@@ -1,0 +1,122 @@
+From e847d45201290b1e20d26d48b65d09d43ae7b45f Mon Sep 17 00:00:00 2001
+Date: Sun, 13 Dec 2026 13:12:35 +0100
+Subject: [PATCH] Support libjwt 3 in the LuCI Pomerium verifier
+
+---
+ app.py     |  8 +++++
+ libjwt3.py | 91 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 99 insertions(+)
+ create mode 100644 libjwt3.py
+
+diff --git a/app.py b/app.py
+index e87115f..5100305 100644
+--- a/app.py
++++ b/app.py
+@@ -28,2 +28,10 @@ class InvalidJWT(Exception):
+ def check_jwt(jwt_str, hostname):
++    if not hasattr(jwt, 'jwt_valid_new'):
++        from libjwt3 import VerificationError, check_jwt as check_jwt3
++
++        try:
++            return check_jwt3(jwt_str, hostname, jwt_public_key)
++        except VerificationError as error:
++            raise InvalidJWT('could not verify jwt') from error
++
+     jv = ctypes.POINTER(jwt.struct_jwt_valid)()
+diff --git a/libjwt3.py b/libjwt3.py
+new file mode 100644
+index 0000000..483d3f6
+--- /dev/null
++++ b/libjwt3.py
+@@ -0,0 +1,91 @@
++"""Verify Pomerium assertions using the libjwt 3 ABI."""
++
++import base64
++import ctypes
++import json
++import re
++import time
++
++
++class VerificationError(Exception):
++    pass
++
++
++def bind(name, result, *arguments):
++    function = getattr(library, name)
++    function.restype = result
++    function.argtypes = arguments
++    return function
++
++
++library = ctypes.CDLL('libjwt.so.14')
++pointer = ctypes.c_void_p
++string = ctypes.c_char_p
++integer = ctypes.c_int
++jwks_create = bind('jwks_create', pointer, string)
++jwks_error_any = bind('jwks_error_any', integer, pointer)
++jwks_item_get = bind('jwks_item_get', pointer, pointer, ctypes.c_size_t)
++jwks_free = bind('jwks_free', None, pointer)
++checker_new = bind('jwt_checker_new', pointer)
++checker_setkey = bind('jwt_checker_setkey', integer, pointer, integer, pointer)
++checker_verify = bind('jwt_checker_verify', integer, pointer, string)
++checker_free = bind('jwt_checker_free', None, pointer)
++algorithm = bind('jwt_str_alg', integer, string)(b'ES256')
++
++
++def pem_to_jwk(pem):
++    der = base64.b64decode(''.join(pem.strip().splitlines()[1:-1]), validate=True)
++    # P-256 SubjectPublicKeyInfo header, including the uncompressed point marker.
++    prefix = bytes.fromhex('3059301306072a8648ce3d020106082a8648ce3d03010703420004')
++    if not der.startswith(prefix) or len(der) != len(prefix) + 64:
++        raise VerificationError('Expected a P-256 public key')
++    point = der[len(prefix):]
++    x, y = (base64.urlsafe_b64encode(part).rstrip(b'=').decode('ascii')
++            for part in (point[:32], point[32:]))
++    return json.dumps({'kty': 'EC', 'crv': 'P-256', 'x': x, 'y': y}).encode('ascii')
++
++
++def check_jwt(token, hostname, public_key):
++    if not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', token):
++        raise VerificationError('Expected a compact signed JWT')
++
++    keys = jwks_create(pem_to_jwk(public_key))
++    if not keys:
++        raise VerificationError('Could not load JWT verification key')
++    checker = None
++    try:
++        if jwks_error_any(keys):
++            raise VerificationError('Invalid JWT verification key')
++        key = jwks_item_get(keys, 0)
++        checker = checker_new()
++        if not key or not checker or checker_setkey(checker, algorithm, key):
++            raise VerificationError('Could not configure JWT verification')
++        if checker_verify(checker, token.encode('ascii')):
++            raise VerificationError('JWT signature or validity check failed')
++    finally:
++        if checker:
++            checker_free(checker)
++        jwks_free(keys)
++
++    payload = token.split('.')[1]
++    try:
++        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
++    except (ValueError, UnicodeError) as error:
++        raise VerificationError('Invalid JWT claims') from error
++    if not isinstance(claims, dict):
++        raise VerificationError('Invalid JWT claims')
++
++    audience = claims.get('aud')
++    if isinstance(audience, str):
++        audience = [audience]
++    allowed = (f'{hostname}.local.sonix.network', f'{hostname}-fallback.local.sonix.network')
++    if not isinstance(audience, list) or not any(host in audience for host in allowed):
++        raise VerificationError('Unexpected Pomerium audience')
++
++    expires = claims.get('exp')
++    if type(expires) not in (int, float) or not time.time() < expires < float('inf'):
++        raise VerificationError('Missing or expired JWT expiration')
++    user = claims.get('user')
++    if not isinstance(user, str) or not user:
++        raise VerificationError('Missing Pomerium user')
++    return user
